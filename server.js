@@ -1,4 +1,3 @@
-
 import express from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
@@ -112,6 +111,14 @@ async function computeUserLedger(userId, initialBalance) {
   };
 }
 
+function normalizeEntitlements(raw) {
+  return {
+    smsAutoSync: Boolean(raw?.smsAutoSync),
+    customThemes: Boolean(raw?.customThemes),
+    premiumVault: Boolean(raw?.premiumVault)
+  };
+}
+
 async function requireAuth(req, res, next) {
   try {
     const authHeader = req.headers.authorization || '';
@@ -221,6 +228,12 @@ app.post('/api/auth/register', async (req, res) => {
       name: name.trim(),
       aliasName: cleanAlias,
       passwordHash: hashPassword(password),
+      accountTier: 'free',
+      entitlements: {
+        smsAutoSync: false,
+        customThemes: false,
+        premiumVault: false
+      },
       cycleEndDate: nextCycle,
       initialBalance: 0,
       monthlyBudget: 0,
@@ -235,7 +248,9 @@ app.post('/api/auth/register', async (req, res) => {
         name: user.name,
         aliasName: user.aliasName,
         avatarUrl: user.avatarUrl,
-        availableBalance: 0
+        availableBalance: 0,
+        accountTier: user.accountTier,
+        entitlements: normalizeEntitlements(user.entitlements)
       }
     });
   } catch (err) {
@@ -262,7 +277,9 @@ app.post('/api/auth/login', async (req, res) => {
         _id: user._id,
         name: user.name,
         aliasName: user.aliasName,
-        avatarUrl: user.avatarUrl
+        avatarUrl: user.avatarUrl,
+        accountTier: user.accountTier || 'free',
+        entitlements: normalizeEntitlements(user.entitlements)
       }
     });
   } catch (err) {
@@ -288,6 +305,8 @@ app.get('/api/bootstrap', requireAuth, async (req, res) => {
         name: user.name,
         aliasName: user.aliasName,
         avatarUrl: user.avatarUrl,
+        accountTier: user.accountTier || 'free',
+        entitlements: normalizeEntitlements(user.entitlements),
         cycleEndDate: user.cycleEndDate,
         monthlyBudget: user.monthlyBudget,
         initialBalance: user.initialBalance,
@@ -331,6 +350,13 @@ app.post('/api/transactions', requireAuth, async (req, res) => {
 
 app.post('/api/transactions/sms-sync', requireAuth, async (req, res) => {
   try {
+    const entitlements = normalizeEntitlements(req.user.entitlements);
+    if (!entitlements.smsAutoSync) {
+      return res.status(403).json({
+        error: 'SMS Auto Detect is a restricted feature. Ask the admin to enable access.'
+      });
+    }
+
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
     if (items.length === 0) {
       return res.json({ added: [], skipped: 0 });
@@ -422,6 +448,8 @@ app.get('/api/profile', requireAuth, async (req, res) => {
         name: user.name,
         aliasName: user.aliasName,
         avatarUrl: user.avatarUrl,
+        accountTier: user.accountTier || 'free',
+        entitlements: normalizeEntitlements(user.entitlements),
         cycleEndDate: user.cycleEndDate,
         monthlyBudget: user.monthlyBudget,
         initialBalance: user.initialBalance,
@@ -483,6 +511,8 @@ app.put('/api/profile', requireAuth, async (req, res) => {
         name: user.name,
         aliasName: user.aliasName,
         avatarUrl: user.avatarUrl,
+        accountTier: user.accountTier || 'free',
+        entitlements: normalizeEntitlements(user.entitlements),
         cycleEndDate: user.cycleEndDate,
         monthlyBudget: user.monthlyBudget,
         initialBalance: user.initialBalance,
@@ -525,11 +555,24 @@ app.delete('/api/profile/banks/:bankId', requireAuth, async (req, res) => {
   }
 });
 
-// Settings
+// Settings (guard custom themes behind entitlement)
 app.put('/api/settings', requireAuth, async (req, res) => {
   try {
     const user = req.user;
-    user.settings = { ...user.settings.toObject(), ...req.body };
+    const entitlements = normalizeEntitlements(user.entitlements);
+    const currentTheme = user.settings?.theme || 'paper';
+
+    if (req.body?.theme && req.body.theme !== 'paper' && !entitlements.customThemes) {
+      return res.status(403).json({
+        error: 'Custom themes require admin feature access.'
+      });
+    }
+
+    user.settings = {
+      ...user.settings.toObject(),
+      ...req.body,
+      theme: entitlements.customThemes ? req.body?.theme || currentTheme : 'paper'
+    };
     await user.save();
     res.json(user.settings);
   } catch (err) {
@@ -742,15 +785,23 @@ app.delete('/api/support/contact/:id', requireCreatorKey, async (req, res) => {
   }
 });
 
-// Admin Console Endpoints
+// Admin Console Endpoints (CRUD & Feature Access Only; no personal/financial user data)
 app.get('/api/admin/overview', requireCreatorKey, async (req, res) => {
   try {
-    const [users, transactions, supporters, messages] = await Promise.all([
-      User.find().select('-passwordHash').sort({ createdAt: -1 }),
+    const [rawUsers, transactions, supporters, messages] = await Promise.all([
+      User.find().select('_id aliasName accountTier entitlements createdAt').sort({ createdAt: -1 }),
       Transaction.find().sort({ date: -1 }).limit(200),
       SupportNote.find().sort({ createdAt: -1 }),
       ContactMessage.find().sort({ createdAt: -1 })
     ]);
+
+    const users = rawUsers.map((u) => ({
+      _id: u._id,
+      aliasName: u.aliasName,
+      accountTier: u.accountTier || 'free',
+      entitlements: normalizeEntitlements(u.entitlements),
+      createdAt: u.createdAt
+    }));
 
     const totalVolume = transactions
       .filter((t) => !t.isDeleted)
@@ -773,6 +824,131 @@ app.get('/api/admin/overview', requireCreatorKey, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/users', requireCreatorKey, async (req, res) => {
+  try {
+    const { aliasName, password } = req.body;
+    if (!aliasName?.trim() || !password || password.length < 6) {
+      return res
+        .status(400)
+        .json({ error: 'Alias and password (min 6 chars) are required' });
+    }
+    const cleanAlias = aliasName.trim().toLowerCase();
+    const exists = await User.findOne({ aliasName: cleanAlias });
+    if (exists) {
+      return res.status(409).json({ error: 'Alias already exists' });
+    }
+
+    const nextCycle = new Date();
+    nextCycle.setDate(nextCycle.getDate() + 30);
+
+    const created = await User.create({
+      name: 'User',
+      aliasName: cleanAlias,
+      passwordHash: hashPassword(password),
+      accountTier: 'free',
+      entitlements: {
+        smsAutoSync: false,
+        customThemes: false,
+        premiumVault: false
+      },
+      cycleEndDate: nextCycle,
+      initialBalance: 0,
+      monthlyBudget: 0,
+      banks: []
+    });
+
+    res.status(201).json({
+      _id: created._id,
+      aliasName: created.aliasName,
+      accountTier: created.accountTier,
+      entitlements: normalizeEntitlements(created.entitlements),
+      createdAt: created.createdAt
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
+  try {
+    const { aliasName, password } = req.body;
+    const targetUser = await User.findById(req.params.id);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (aliasName?.trim()) {
+      const cleanAlias = aliasName.trim().toLowerCase();
+      const taken = await User.findOne({
+        aliasName: cleanAlias,
+        _id: { $ne: targetUser._id }
+      });
+      if (taken) {
+        return res.status(409).json({ error: 'Alias already in use' });
+      }
+      targetUser.aliasName = cleanAlias;
+    }
+
+    if (password && password.trim().length >= 6) {
+      targetUser.passwordHash = hashPassword(password.trim());
+    }
+
+    await targetUser.save();
+    res.json({
+      _id: targetUser._id,
+      aliasName: targetUser.aliasName,
+      accountTier: targetUser.accountTier || 'free',
+      entitlements: normalizeEntitlements(targetUser.entitlements),
+      createdAt: targetUser.createdAt
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => {
+  try {
+    const { accountTier, entitlements } = req.body;
+    const targetUser = await User.findById(req.params.id);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (accountTier === 'free' || accountTier === 'premium') {
+      targetUser.accountTier = accountTier;
+    }
+
+    if (entitlements && typeof entitlements === 'object') {
+      const current = normalizeEntitlements(targetUser.entitlements);
+      targetUser.entitlements = {
+        smsAutoSync:
+          typeof entitlements.smsAutoSync === 'boolean'
+            ? entitlements.smsAutoSync
+            : current.smsAutoSync,
+        customThemes:
+          typeof entitlements.customThemes === 'boolean'
+            ? entitlements.customThemes
+            : current.customThemes,
+        premiumVault:
+          typeof entitlements.premiumVault === 'boolean'
+            ? entitlements.premiumVault
+            : current.premiumVault
+      };
+    }
+
+    await targetUser.save();
+    res.json({
+      _id: targetUser._id,
+      aliasName: targetUser.aliasName,
+      accountTier: targetUser.accountTier || 'free',
+      entitlements: normalizeEntitlements(targetUser.entitlements),
+      createdAt: targetUser.createdAt
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
   }
 });
 

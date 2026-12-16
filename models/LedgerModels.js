@@ -15,6 +15,15 @@ const BankAccountSchema = new mongoose.Schema(
   { _id: true }
 );
 
+const EntitlementsSchema = new mongoose.Schema(
+  {
+    smsAutoSync: { type: Boolean, default: false },
+    customThemes: { type: Boolean, default: false },
+    premiumVault: { type: Boolean, default: false }
+  },
+  { _id: false }
+);
+
 const UserSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, default: 'Guest' },
@@ -24,6 +33,15 @@ const UserSchema = new mongoose.Schema(
       default: '/creator.png'
     },
     passwordHash: { type: String, required: true },
+    accountTier: { type: String, enum: ['free', 'premium'], default: 'free' },
+    entitlements: {
+      type: EntitlementsSchema,
+      default: () => ({
+        smsAutoSync: false,
+        customThemes: false,
+        premiumVault: false
+      })
+    },
     cycleEndDate: { type: Date, required: true },
     monthlyBudget: { type: Number, default: 45000 },
     initialBalance: { type: Number, default: 65000 },
