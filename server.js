@@ -990,6 +990,58 @@ app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
   }
 });
 
+app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => {
+  try {
+    const { accountTier, entitlements } = req.body;
+    const targetUser = await User.findById(req.params.id);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const current = normalizeEntitlements(targetUser.entitlements);
+    const nextEntitlements =
+      entitlements && typeof entitlements === 'object'
+        ? {
+            smsAutoSync:
+              typeof entitlements.smsAutoSync === 'boolean'
+                ? entitlements.smsAutoSync
+                : current.smsAutoSync,
+            customThemes:
+              typeof entitlements.customThemes === 'boolean'
+                ? entitlements.customThemes
+                : current.customThemes,
+            premiumVault:
+              typeof entitlements.premiumVault === 'boolean'
+                ? entitlements.premiumVault
+                : current.premiumVault
+          }
+        : current;
+
+    targetUser.entitlements = nextEntitlements;
+    targetUser.markModified('entitlements');
+
+    if (accountTier === 'free' || accountTier === 'premium') {
+      targetUser.accountTier = accountTier;
+    } else {
+      targetUser.accountTier = Object.values(nextEntitlements).some(Boolean)
+        ? 'premium'
+        : 'free';
+    }
+
+    await targetUser.save();
+
+    res.json({
+      _id: targetUser._id,
+      aliasName: targetUser.aliasName,
+      accountTier: targetUser.accountTier,
+      entitlements: normalizeEntitlements(targetUser.entitlements),
+      createdAt: targetUser.createdAt
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 const PORT = process.env.PORT || 5000;
 if (!process.env.VERCEL) {
   ensureDbConnected()
