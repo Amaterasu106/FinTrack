@@ -927,77 +927,6 @@ app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => 
       return res.status(404).json({ error: 'User not found' });
     }
 
-    if (accountTier === 'free' || accountTier === 'premium') {
-      targetUser.accountTier = accountTier;
-    }
-
-    if (entitlements && typeof entitlements === 'object') {
-      const current = normalizeEntitlements(targetUser.entitlements);
-      targetUser.entitlements = {
-        smsAutoSync:
-          typeof entitlements.smsAutoSync === 'boolean'
-            ? entitlements.smsAutoSync
-            : current.smsAutoSync,
-        customThemes:
-          typeof entitlements.customThemes === 'boolean'
-            ? entitlements.customThemes
-            : current.customThemes,
-        premiumVault:
-          typeof entitlements.premiumVault === 'boolean'
-            ? entitlements.premiumVault
-            : current.premiumVault
-      };
-    }
-
-    await targetUser.save();
-    res.json({
-      _id: targetUser._id,
-      aliasName: targetUser.aliasName,
-      accountTier: targetUser.accountTier || 'free',
-      entitlements: normalizeEntitlements(targetUser.entitlements),
-      createdAt: targetUser.createdAt
-    });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.delete('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
-  try {
-    await Transaction.deleteMany({ userId: req.params.id });
-    await User.findByIdAndDelete(req.params.id);
-    res.json({ deleted: true, id: req.params.id });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.delete('/api/admin/transactions/:id', requireCreatorKey, async (req, res) => {
-  try {
-    await Transaction.findByIdAndDelete(req.params.id);
-    res.json({ deleted: true, id: req.params.id });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
-  try {
-    await SupportNote.findByIdAndDelete(req.params.id);
-    res.json({ deleted: true, id: req.params.id });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => {
-  try {
-    const { accountTier, entitlements } = req.body;
-    const targetUser = await User.findById(req.params.id);
-    if (!targetUser) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
     const current = normalizeEntitlements(targetUser.entitlements);
     const nextEntitlements =
       entitlements && typeof entitlements === 'object'
@@ -1037,6 +966,34 @@ app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => 
       entitlements: normalizeEntitlements(targetUser.entitlements),
       createdAt: targetUser.createdAt
     });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
+  try {
+    await Transaction.deleteMany({ userId: req.params.id });
+    await User.findByIdAndDelete(req.params.id);
+    res.json({ deleted: true, id: req.params.id });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/admin/transactions/:id', requireCreatorKey, async (req, res) => {
+  try {
+    await Transaction.findByIdAndDelete(req.params.id);
+    res.json({ deleted: true, id: req.params.id });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
+  try {
+    await SupportNote.findByIdAndDelete(req.params.id);
+    res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
