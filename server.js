@@ -83,6 +83,26 @@ function verifyAuthToken(token) {
   return parsed.sub;
 }
 
+function normalizeEntitlements(raw) {
+  return {
+    smsAutoSync: Boolean(raw?.smsAutoSync),
+    customThemes: Boolean(raw?.customThemes),
+    premiumVault: Boolean(raw?.premiumVault)
+  };
+}
+
+function serializeUser(user, extra = {}) {
+  return {
+    _id: user._id,
+    name: user.name,
+    aliasName: user.aliasName,
+    avatarUrl: user.avatarUrl,
+    accountTier: user.accountTier || 'free',
+    entitlements: normalizeEntitlements(user.entitlements),
+    ...extra
+  };
+}
+
 async function computeUserLedger(userId, initialBalance) {
   const activeTransactions = await Transaction.find({
     userId,
@@ -108,14 +128,6 @@ async function computeUserLedger(userId, initialBalance) {
     totalIncome,
     totalSpend,
     availableBalance
-  };
-}
-
-function normalizeEntitlements(raw) {
-  return {
-    smsAutoSync: Boolean(raw?.smsAutoSync),
-    customThemes: Boolean(raw?.customThemes),
-    premiumVault: Boolean(raw?.premiumVault)
   };
 }
 
@@ -243,15 +255,7 @@ app.post('/api/auth/register', async (req, res) => {
     const token = signAuthToken(user._id);
     res.status(201).json({
       token,
-      user: {
-        _id: user._id,
-        name: user.name,
-        aliasName: user.aliasName,
-        avatarUrl: user.avatarUrl,
-        availableBalance: 0,
-        accountTier: user.accountTier,
-        entitlements: normalizeEntitlements(user.entitlements)
-      }
+      user: serializeUser(user, { availableBalance: 0 })
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -273,14 +277,21 @@ app.post('/api/auth/login', async (req, res) => {
     const token = signAuthToken(user._id);
     res.json({
       token,
-      user: {
-        _id: user._id,
-        name: user.name,
-        aliasName: user.aliasName,
-        avatarUrl: user.avatarUrl,
-        accountTier: user.accountTier || 'free',
-        entitlements: normalizeEntitlements(user.entitlements)
-      }
+      user: serializeUser(user)
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Live Entitlements Endpoint (refreshes SMS Auto Sync / feature access from DB)
+app.get('/api/me/entitlements', requireAuth, async (req, res) => {
+  try {
+    const entitlements = normalizeEntitlements(req.user.entitlements);
+    res.json({
+      ok: true,
+      accountTier: req.user.accountTier || 'free',
+      entitlements
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -300,20 +311,14 @@ app.get('/api/bootstrap', requireAuth, async (req, res) => {
     } = await computeUserLedger(user._id, user.initialBalance);
 
     res.json({
-      user: {
-        _id: user._id,
-        name: user.name,
-        aliasName: user.aliasName,
-        avatarUrl: user.avatarUrl,
-        accountTier: user.accountTier || 'free',
-        entitlements: normalizeEntitlements(user.entitlements),
+      user: serializeUser(user, {
         cycleEndDate: user.cycleEndDate,
         monthlyBudget: user.monthlyBudget,
         initialBalance: user.initialBalance,
         availableBalance,
         banks: user.banks,
         settings: user.settings
-      },
+      }),
       summary: { availableBalance, totalSpend, totalIncome },
       transactions: activeTransactions,
       trash: trashedTransactions
@@ -443,20 +448,14 @@ app.get('/api/profile', requireAuth, async (req, res) => {
       user.initialBalance
     );
     res.json({
-      user: {
-        _id: user._id,
-        name: user.name,
-        aliasName: user.aliasName,
-        avatarUrl: user.avatarUrl,
-        accountTier: user.accountTier || 'free',
-        entitlements: normalizeEntitlements(user.entitlements),
+      user: serializeUser(user, {
         cycleEndDate: user.cycleEndDate,
         monthlyBudget: user.monthlyBudget,
         initialBalance: user.initialBalance,
         availableBalance,
         banks: user.banks,
         settings: user.settings
-      },
+      }),
       summary: { availableBalance, totalSpend, totalIncome }
     });
   } catch (err) {
@@ -506,20 +505,14 @@ app.put('/api/profile', requireAuth, async (req, res) => {
     );
 
     res.json({
-      user: {
-        _id: user._id,
-        name: user.name,
-        aliasName: user.aliasName,
-        avatarUrl: user.avatarUrl,
-        accountTier: user.accountTier || 'free',
-        entitlements: normalizeEntitlements(user.entitlements),
+      user: serializeUser(user, {
         cycleEndDate: user.cycleEndDate,
         monthlyBudget: user.monthlyBudget,
         initialBalance: user.initialBalance,
         availableBalance: currentBalance,
         banks: user.banks,
         settings: user.settings
-      },
+      }),
       summary: { availableBalance: currentBalance, totalSpend, totalIncome }
     });
   } catch (err) {
@@ -998,6 +991,33 @@ app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'https://localhost',
+  'http://localhost'
+];
+
+const corsOptions = {
+  origin(origin, callback) {
+    // Allow non-browser requests (curl/Render health) or allowlisted origins + any Vercel preview/prod app
+    if (
+      !origin ||
+      allowedOrigins.includes(origin) ||
+      /^https:\/\/.*\.vercel\.app$/.test(origin)
+    ) {
+      return callback(null, true);
+    }
+    return callback(null, true);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-creator-key']
+};
+
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 
 const PORT = process.env.PORT || 5000;
 if (!process.env.VERCEL) {
