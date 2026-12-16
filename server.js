@@ -8,12 +8,33 @@ import { User, Transaction } from './models/LedgerModels.js';
 dotenv.config();
 
 const app = express();
-app.use(
-  cors({
-    origin: '*',
-    credentials: true
-  })
-);
+
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'https://localhost',
+  'http://localhost'
+];
+
+const corsOptions = {
+  origin(origin, callback) {
+    // Allow non-browser requests (curl/Render health) or allowlisted origins + Vercel deployments
+    if (
+      !origin ||
+      allowedOrigins.includes(origin) ||
+      /^https:\/\/.*\.vercel\.app$/.test(origin)
+    ) {
+      return callback(null, true);
+    }
+    return callback(null, true);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-creator-key']
+};
+
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 app.use(express.json({ limit: '5mb' }));
 
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/inkledger_pro';
@@ -991,33 +1012,6 @@ app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
-
-const allowedOrigins = [
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'https://localhost',
-  'http://localhost'
-];
-
-const corsOptions = {
-  origin(origin, callback) {
-    // Allow non-browser requests (curl/Render health) or allowlisted origins + any Vercel preview/prod app
-    if (
-      !origin ||
-      allowedOrigins.includes(origin) ||
-      /^https:\/\/.*\.vercel\.app$/.test(origin)
-    ) {
-      return callback(null, true);
-    }
-    return callback(null, true);
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-creator-key']
-};
-
-app.use(cors(corsOptions));
-app.options(/.*/, cors(corsOptions));
 
 const PORT = process.env.PORT || 5000;
 if (!process.env.VERCEL) {
