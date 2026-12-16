@@ -555,24 +555,34 @@ app.delete('/api/profile/banks/:bankId', requireAuth, async (req, res) => {
   }
 });
 
-// Settings (guard custom themes behind entitlement)
+// Settings (guard custom themes behind entitlement and persist cleanly)
 app.put('/api/settings', requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const entitlements = normalizeEntitlements(user.entitlements);
-    const currentTheme = user.settings?.theme || 'paper';
+    const currentSettings = user.settings?.toObject
+      ? user.settings.toObject()
+      : { ...(user.settings || {}) };
+    const currentTheme = currentSettings.theme || 'paper';
 
     if (req.body?.theme && req.body.theme !== 'paper' && !entitlements.customThemes) {
       return res.status(403).json({
-        error: 'Custom themes require admin feature access.'
+        error: 'Custom themes require admin access. Enable Themes in Admin Console first.'
       });
     }
 
+    const nextTheme = req.body?.theme
+      ? entitlements.customThemes || req.body.theme === 'paper'
+        ? req.body.theme
+        : currentTheme
+      : currentTheme;
+
     user.settings = {
-      ...user.settings.toObject(),
+      ...currentSettings,
       ...req.body,
-      theme: entitlements.customThemes ? req.body?.theme || currentTheme : 'paper'
+      theme: nextTheme
     };
+    user.markModified('settings');
     await user.save();
     res.json(user.settings);
   } catch (err) {
