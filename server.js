@@ -47,6 +47,12 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
 app.use(express.json({ limit: '5mb' }));
+app.use((req, _res, next) => {
+  if (req.body === undefined || req.body === null) {
+    req.body = {};
+  }
+  next();
+});
 
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/inkledger_pro';
 const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
@@ -75,7 +81,8 @@ app.use(async (_req, res, next) => {
     await ensureDbConnected();
     next();
   } catch (err) {
-    res.status(500).json({ error: `Database connection error: ${err.message}` });
+    console.error('Database connection error:', err);
+    res.status(503).json({ error: 'Database temporarily unavailable. Please try again shortly.' });
   }
 });
 
@@ -366,6 +373,9 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
       user: serializeUser(user, { availableBalance: 0 })
     });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'An account with that alias already exists' });
+    }
     res.status(400).json({ error: err.message });
   }
 });
@@ -1221,6 +1231,9 @@ app.post('/api/admin/users', requireCreatorKey, async (req, res) => {
       createdAt: created.createdAt
     });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'Alias already exists' });
+    }
     res.status(400).json({ error: err.message });
   }
 });
@@ -1370,9 +1383,49 @@ app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
   }
 });
 
-app.use((err, _req, res, _next) => {
-  const status = err?.status || (err?.message?.includes('CORS') ? 403 : 400);
-  res.status(status).json({ error: err?.message || 'Request error' });
+app.use((req, res) => {
+  res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}` });
+});
+
+app.use((err, _req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload is too large' });
+  }
+  if (err?.name === 'CastError') {
+    return res.status(400).json({ error: 'Invalid identifier format' });
+  }
+  if (err?.name === 'ValidationError') {
+    return res.status(400).json({ error: err.message || 'Validation failed' });
+  }
+  if (err?.code === 11000) {
+    return res.status(409).json({ error: 'Duplicate resource conflict' });
+  }
+  if (err?.message?.includes('CORS')) {
+    return res.status(403).json({ error: err.message });
+  }
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600
+    ? err.status
+    : 500;
+  if (status >= 500) {
+    console.error('Unhandled server error:', err);
+  }
+  return res.status(status).json({
+    error: status >= 500 ? 'Internal server error. Please try again.' : err?.message || 'Request error'
+  });
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
 });
 
 const PORT = process.env.PORT || 5000;
