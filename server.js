@@ -299,8 +299,35 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'fintrack-backend' });
 });
 
+const authAttempts = new Map();
+function authRateLimit(req, res, next) {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const maxAttempts = 25;
+  const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+  const entry = authAttempts.get(ip);
+
+  if (!entry || now > entry.resetAt) {
+    authAttempts.set(ip, { count: 1, resetAt: now + windowMs });
+    if (authAttempts.size > 1000) {
+      for (const [k, v] of authAttempts) {
+        if (now > v.resetAt) authAttempts.delete(k);
+      }
+    }
+    return next();
+  }
+
+  entry.count += 1;
+  if (entry.count > maxAttempts) {
+    return res.status(429).json({
+      error: 'Too many authentication attempts. Please wait a few minutes and try again.'
+    });
+  }
+  return next();
+}
+
 // Auth Endpoints
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimit, async (req, res) => {
   try {
     const { name, aliasName, password } = req.body;
     if (!name?.trim() || !aliasName?.trim() || !password || password.length < 6) {
@@ -343,7 +370,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimit, async (req, res) => {
   try {
     const { aliasName, password } = req.body;
     if (!aliasName?.trim() || !password) {
@@ -674,6 +701,31 @@ app.put('/api/profile', requireAuth, async (req, res) => {
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// Self-service account & data deletion (Google Play Account Deletion Policy)
+app.delete('/api/profile', requireAuth, async (req, res) => {
+  try {
+    const password = req.body?.password;
+    if (typeof password !== 'string' || !password) {
+      return res.status(400).json({ error: 'Current password is required to delete your account' });
+    }
+    if (!verifyPassword(password, req.user.passwordHash)) {
+      return res.status(401).json({ error: 'Incorrect password' });
+    }
+
+    const userId = req.user._id;
+    await Promise.all([
+      Transaction.deleteMany({ userId }),
+      SupportNote.deleteMany({ userId }),
+      ContactMessage.deleteMany({ senderUserId: userId }),
+      User.findByIdAndDelete(userId)
+    ]);
+
+    res.json({ deleted: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
