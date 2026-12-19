@@ -9,12 +9,23 @@ dotenv.config();
 
 const app = express();
 
-const allowedOrigins = [
+const defaultAllowedOrigins = [
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'http://localhost:5174',
+  'http://127.0.0.1:5174',
   'https://localhost',
-  'http://localhost'
+  'http://localhost',
+  'capacitor://localhost',
+  'ionic://localhost'
 ];
+
+const extraOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const allowedOrigins = [...new Set([...defaultAllowedOrigins, ...extraOrigins])];
 
 const corsOptions = {
   origin(origin, callback) {
@@ -22,11 +33,11 @@ const corsOptions = {
     if (
       !origin ||
       allowedOrigins.includes(origin) ||
-      /^https:\/\/.*\.vercel\.app$/.test(origin)
+      /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)
     ) {
       return callback(null, true);
     }
-    return callback(null, true);
+    return callback(new Error(`Origin ${origin} not allowed by CORS`));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -40,6 +51,9 @@ app.use(express.json({ limit: '5mb' }));
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/inkledger_pro';
 const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
 
+if (!process.env.AUTH_SECRET) {
+  console.warn('Warning: AUTH_SECRET is not set in backend/.env; sessions will reset on restart');
+}
 if (!process.env.CREATOR_INBOX_KEY) {
   console.warn('Warning: CREATOR_INBOX_KEY is not set in backend/.env');
 }
@@ -71,12 +85,19 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
 }
 
 function verifyPassword(password, storedHash) {
-  if (!storedHash || !storedHash.includes(':')) return false;
-  const [salt, originalHex] = storedHash.split(':');
-  const candidateBuf = crypto.scryptSync(password, salt, 64);
-  const originalBuf = Buffer.from(originalHex, 'hex');
-  if (candidateBuf.length !== originalBuf.length) return false;
-  return crypto.timingSafeEqual(candidateBuf, originalBuf);
+  if (typeof password !== 'string' || !storedHash || !storedHash.includes(':')) return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  if (!salt || !originalHex || !/^[0-9a-f]+$/i.test(originalHex)) return false;
+  try {
+    const candidateBuf = crypto.scryptSync(password, salt, 64);
+    const originalBuf = Buffer.from(originalHex, 'hex');
+    if (candidateBuf.length !== originalBuf.length) return false;
+    return crypto.timingSafeEqual(candidateBuf, originalBuf);
+  } catch {
+    return false;
+  }
 }
 
 function signAuthToken(userId) {
@@ -91,17 +112,24 @@ function signAuthToken(userId) {
 }
 
 function verifyAuthToken(token) {
-  if (!token || !token.includes('.')) return null;
-  const [payload, sig] = token.split('.');
-  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return null;
+  try {
+    const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (typeof parsed?.sub !== 'string' || !parsed.exp || Date.now() > parsed.exp) return null;
+    return parsed.sub;
+  } catch {
     return null;
   }
-  const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-  if (!parsed.exp || Date.now() > parsed.exp) return null;
-  return parsed.sub;
 }
 
 function normalizeEntitlements(raw) {
@@ -110,6 +138,21 @@ function normalizeEntitlements(raw) {
     customThemes: Boolean(raw?.customThemes),
     premiumVault: Boolean(raw?.premiumVault)
   };
+}
+
+function normalizeSettings(rawSettings) {
+  const s = rawSettings?.toObject ? rawSettings.toObject() : { ...(rawSettings || {}) };
+  if (s.theme === 'blueprint') {
+    s.theme = 'orange';
+  }
+  s.customTheme = {
+    bg: s.customTheme?.bg || '#F5F0FF',
+    card: s.customTheme?.card || '#FFFFFF',
+    ink: s.customTheme?.ink || '#1E1B4B',
+    obsidian: s.customTheme?.obsidian || '#312E81',
+    lime: s.customTheme?.lime || '#F472B6'
+  };
+  return s;
 }
 
 function serializeUser(user, extra = {}) {
@@ -173,10 +216,27 @@ async function requireAuth(req, res, next) {
 
 function requireCreatorKey(req, res, next) {
   const key = req.headers['x-creator-key'];
-  if (!process.env.CREATOR_INBOX_KEY || key !== process.env.CREATOR_INBOX_KEY) {
+  const expected = process.env.CREATOR_INBOX_KEY;
+  if (!expected || typeof key !== 'string' || !key) {
+    return res.status(403).json({ error: 'Invalid Creator / Admin Secret Key' });
+  }
+  const keyHash = crypto.createHash('sha256').update(key).digest();
+  const expHash = crypto.createHash('sha256').update(expected).digest();
+  if (!crypto.timingSafeEqual(keyHash, expHash)) {
     return res.status(403).json({ error: 'Invalid Creator / Admin Secret Key' });
   }
   next();
+}
+
+function isSafeAvatarUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('data:image/')
+  );
 }
 
 const SupportNoteSchema = new mongoose.Schema(
@@ -338,7 +398,7 @@ app.get('/api/bootstrap', requireAuth, async (req, res) => {
         initialBalance: user.initialBalance,
         availableBalance,
         banks: user.banks,
-        settings: user.settings
+        settings: normalizeSettings(user.settings)
       }),
       summary: { availableBalance, totalSpend, totalIncome },
       transactions: activeTransactions,
@@ -353,20 +413,35 @@ app.get('/api/bootstrap', requireAuth, async (req, res) => {
 app.post('/api/transactions', requireAuth, async (req, res) => {
   try {
     const { amount, type, reason, category, note, bankId, date, source, smsRef } = req.body;
-    if (!amount || Number(amount) <= 0) {
-      return res.status(400).json({ error: 'Amount must be greater than 0' });
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ error: 'Amount must be a finite number greater than 0' });
     }
+    if (type !== 'expense' && type !== 'income') {
+      return res.status(400).json({ error: 'Transaction type must be expense or income' });
+    }
+    if (typeof reason !== 'string' || !reason.trim()) {
+      return res.status(400).json({ error: 'Reason is required' });
+    }
+    if (bankId && !mongoose.isValidObjectId(bankId)) {
+      return res.status(400).json({ error: 'Invalid bankId' });
+    }
+    const parsedDate = date ? new Date(date) : new Date();
+    if (Number.isNaN(parsedDate.getTime())) {
+      return res.status(400).json({ error: 'Invalid transaction date' });
+    }
+
     const tx = await Transaction.create({
       userId: req.user._id,
-      amount: Number(amount),
+      amount: numericAmount,
       type,
-      reason,
-      category: category || 'General',
-      note: note || '',
+      reason: reason.trim(),
+      category: typeof category === 'string' && category.trim() ? category.trim() : 'General',
+      note: typeof note === 'string' ? note.trim() : '',
       bankId: bankId || null,
-      date: date || new Date(),
+      date: parsedDate,
       source: source === 'sms' ? 'sms' : 'manual',
-      smsRef: smsRef || null
+      smsRef: typeof smsRef === 'string' && smsRef.trim() ? smsRef.trim() : null
     });
     res.status(201).json(tx);
   } catch (err) {
@@ -388,26 +463,36 @@ app.post('/api/transactions/sms-sync', requireAuth, async (req, res) => {
       return res.json({ added: [], skipped: 0 });
     }
 
-    const refs = items.map((i) => i.smsRef).filter(Boolean);
+    const refs = items
+      .map((i) => (typeof i?.smsRef === 'string' ? i.smsRef.trim() : ''))
+      .filter(Boolean);
     const existing = await Transaction.find({
       userId: req.user._id,
       smsRef: { $in: refs }
     }).select('smsRef');
-    const existingRefs = new Set(existing.map((e) => e.smsRef));
+    const seenRefs = new Set(existing.map((e) => e.smsRef));
 
-    const docsToInsert = items
-      .filter((item) => Number(item.amount) > 0 && item.smsRef && !existingRefs.has(item.smsRef))
-      .map((item) => ({
+    const docsToInsert = [];
+    for (const item of items) {
+      const numericAmount = Number(item?.amount);
+      const ref = typeof item?.smsRef === 'string' ? item.smsRef.trim() : '';
+      if (!Number.isFinite(numericAmount) || numericAmount <= 0 || !ref || seenRefs.has(ref)) {
+        continue;
+      }
+      seenRefs.add(ref);
+      const parsedDate = item?.date ? new Date(item.date) : new Date();
+      docsToInsert.push({
         userId: req.user._id,
-        amount: Number(item.amount),
+        amount: numericAmount,
         type: item.type === 'income' ? 'income' : 'expense',
         reason: String(item.title || item.reason || 'SMS Transaction').trim(),
-        category: item.category || 'UPI / Bank',
-        note: item.note || 'Auto-synced via SMS',
-        date: item.date ? new Date(item.date) : new Date(),
+        category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'UPI / Bank',
+        note: typeof item.note === 'string' && item.note.trim() ? item.note.trim() : 'Auto-synced via SMS',
+        date: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
         source: 'sms',
-        smsRef: String(item.smsRef).trim()
-      }));
+        smsRef: ref
+      });
+    }
 
     const added = docsToInsert.length > 0 ? await Transaction.insertMany(docsToInsert) : [];
     res.status(201).json({
@@ -421,6 +506,9 @@ app.post('/api/transactions/sms-sync', requireAuth, async (req, res) => {
 
 app.patch('/api/transactions/:id/trash', requireAuth, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid transaction ID' });
+    }
     const tx = await Transaction.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id },
       { isDeleted: true, deletedAt: new Date() },
@@ -435,6 +523,9 @@ app.patch('/api/transactions/:id/trash', requireAuth, async (req, res) => {
 
 app.patch('/api/transactions/:id/restore', requireAuth, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid transaction ID' });
+    }
     const tx = await Transaction.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id },
       { isDeleted: false, deletedAt: null },
@@ -449,6 +540,9 @@ app.patch('/api/transactions/:id/restore', requireAuth, async (req, res) => {
 
 app.delete('/api/transactions/:id', requireAuth, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid transaction ID' });
+    }
     const deleted = await Transaction.findOneAndDelete({
       _id: req.params.id,
       userId: req.user._id
@@ -475,7 +569,7 @@ app.get('/api/profile', requireAuth, async (req, res) => {
         initialBalance: user.initialBalance,
         availableBalance,
         banks: user.banks,
-        settings: user.settings
+        settings: normalizeSettings(user.settings)
       }),
       summary: { availableBalance, totalSpend, totalIncome }
     });
@@ -497,25 +591,67 @@ app.put('/api/profile', requireAuth, async (req, res) => {
       availableBalance
     } = req.body;
 
-    if (name) user.name = name.trim();
-    if (aliasName) user.aliasName = aliasName.trim().toLowerCase();
-    if (avatarUrl) user.avatarUrl = avatarUrl;
-    if (cycleEndDate) user.cycleEndDate = new Date(cycleEndDate);
-    if (typeof monthlyBudget !== 'undefined' && Number(monthlyBudget) >= 0) {
-      user.monthlyBudget = Number(monthlyBudget);
+    if (typeof name === 'string') {
+      if (!name.trim()) {
+        return res.status(400).json({ error: 'Full name cannot be empty' });
+      }
+      user.name = name.trim();
+    }
+
+    if (typeof aliasName === 'string') {
+      const cleanAlias = aliasName.trim().toLowerCase();
+      if (!cleanAlias) {
+        return res.status(400).json({ error: 'Alias cannot be empty' });
+      }
+      if (cleanAlias !== user.aliasName) {
+        const taken = await User.findOne({ aliasName: cleanAlias, _id: { $ne: user._id } });
+        if (taken) {
+          return res.status(409).json({ error: 'Alias already in use' });
+        }
+        user.aliasName = cleanAlias;
+      }
+    }
+
+    if (typeof avatarUrl === 'string' && avatarUrl.trim()) {
+      if (!isSafeAvatarUrl(avatarUrl)) {
+        return res.status(400).json({ error: 'Invalid avatar URL format' });
+      }
+      user.avatarUrl = avatarUrl.trim();
+    }
+
+    if (cycleEndDate !== undefined && cycleEndDate !== null && cycleEndDate !== '') {
+      const parsedCycle = new Date(cycleEndDate);
+      if (Number.isNaN(parsedCycle.getTime())) {
+        return res.status(400).json({ error: 'Invalid cycle end date' });
+      }
+      user.cycleEndDate = parsedCycle;
+    }
+
+    if (monthlyBudget !== undefined && monthlyBudget !== null && monthlyBudget !== '') {
+      const numericBudget = Number(monthlyBudget);
+      if (!Number.isFinite(numericBudget) || numericBudget < 0) {
+        return res.status(400).json({ error: 'Monthly budget must be a non-negative number' });
+      }
+      user.monthlyBudget = numericBudget;
     }
 
     if (
       availableBalance !== undefined &&
       availableBalance !== null &&
-      availableBalance !== '' &&
-      !Number.isNaN(Number(availableBalance))
+      availableBalance !== ''
     ) {
+      const numericAvail = Number(availableBalance);
+      if (!Number.isFinite(numericAvail)) {
+        return res.status(400).json({ error: 'Available balance must be a valid number' });
+      }
       const { totalIncome, totalSpend } = await computeUserLedger(user._id, user.initialBalance);
-      user.initialBalance = Number(availableBalance) - totalIncome + totalSpend;
+      user.initialBalance = numericAvail - totalIncome + totalSpend;
     }
 
-    if (password && password.trim().length >= 6) {
+    if (typeof password === 'string' && password.length > 0) {
+      if (password.trim().length < 6) {
+        return res.status(400).json({ error: 'New password must be at least 6 characters' });
+      }
       user.passwordHash = hashPassword(password.trim());
     }
 
@@ -532,7 +668,7 @@ app.put('/api/profile', requireAuth, async (req, res) => {
         initialBalance: user.initialBalance,
         availableBalance: currentBalance,
         banks: user.banks,
-        settings: user.settings
+        settings: normalizeSettings(user.settings)
       }),
       summary: { availableBalance: currentBalance, totalSpend, totalIncome }
     });
@@ -545,12 +681,26 @@ app.post('/api/profile/banks', requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const { bankName, accountMask, accountType, balance, accentColor } = req.body;
+    if (typeof bankName !== 'string' || !bankName.trim()) {
+      return res.status(400).json({ error: 'Bank name is required' });
+    }
+    const cleanMask = String(accountMask ?? '').replace(/\s+/g, '');
+    if (!cleanMask) {
+      return res.status(400).json({ error: 'Account last 4 digits are required' });
+    }
+    const validTypes = ['Checking', 'Savings', 'UPI / Wallet', 'Credit'];
+    const resolvedType = validTypes.includes(accountType) ? accountType : 'Checking';
+    const numericBalance = Number(balance ?? 0);
+    if (!Number.isFinite(numericBalance)) {
+      return res.status(400).json({ error: 'Bank balance must be a valid number' });
+    }
+
     user.banks.push({
-      bankName,
-      accountMask: `•••• ${String(accountMask).slice(-4)}`,
-      accountType: accountType || 'Checking',
-      balance: Number(balance) || 0,
-      accentColor: accentColor || '#2563EB'
+      bankName: bankName.trim(),
+      accountMask: `•••• ${cleanMask.slice(-4)}`,
+      accountType: resolvedType,
+      balance: numericBalance,
+      accentColor: typeof accentColor === 'string' && accentColor.trim() ? accentColor.trim() : '#2563EB'
     });
     await user.save();
     res.status(201).json(user.banks);
@@ -561,7 +711,14 @@ app.post('/api/profile/banks', requireAuth, async (req, res) => {
 
 app.delete('/api/profile/banks/:bankId', requireAuth, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.bankId)) {
+      return res.status(400).json({ error: 'Invalid bank ID' });
+    }
+    const beforeCount = req.user.banks.length;
     req.user.banks = req.user.banks.filter((b) => String(b._id) !== req.params.bankId);
+    if (req.user.banks.length === beforeCount) {
+      return res.status(404).json({ error: 'Bank account not found' });
+    }
     await req.user.save();
     res.json(req.user.banks);
   } catch (err) {
@@ -574,31 +731,121 @@ app.put('/api/settings', requireAuth, async (req, res) => {
   try {
     const user = req.user;
     const entitlements = normalizeEntitlements(user.entitlements);
-    const currentSettings = user.settings?.toObject
-      ? user.settings.toObject()
-      : { ...(user.settings || {}) };
-    const currentTheme = currentSettings.theme || 'paper';
+    const currentSettings = normalizeSettings(user.settings);
+    const validThemes = ['paper', 'orange', 'matcha', 'midnight', 'custom'];
+    const currentTheme = validThemes.includes(currentSettings.theme)
+      ? currentSettings.theme
+      : 'paper';
 
-    if (req.body?.theme && req.body.theme !== 'paper' && !entitlements.customThemes) {
-      return res.status(403).json({
-        error: 'Custom themes require admin access. Enable Themes in Admin Console first.'
-      });
+    const validPatterns = ['dots', 'lined', 'grid', 'plain'];
+    const updates = {};
+
+    if (req.body?.theme !== undefined) {
+      const incomingTheme = req.body.theme === 'blueprint' ? 'orange' : req.body.theme;
+      if (!validThemes.includes(incomingTheme)) {
+        return res.status(400).json({ error: 'Invalid theme' });
+      }
+      if (incomingTheme !== 'paper' && !entitlements.customThemes) {
+        return res.status(403).json({
+          error: 'Custom themes require admin access. Enable Themes in Admin Console first.'
+        });
+      }
+      updates.theme = incomingTheme;
     }
 
-    const nextTheme = req.body?.theme
-      ? entitlements.customThemes || req.body.theme === 'paper'
-        ? req.body.theme
+    if (req.body?.customTheme !== undefined) {
+      if (!entitlements.customThemes) {
+        return res.status(403).json({
+          error: 'Custom themes require admin access. Enable Themes in Admin Console first.'
+        });
+      }
+      const rawCustom = req.body.customTheme;
+      if (!rawCustom || typeof rawCustom !== 'object') {
+        return res.status(400).json({ error: 'Invalid customTheme payload' });
+      }
+      const hexRegex = /^#[0-9a-fA-F]{6}$/;
+      const existingCustom = currentSettings.customTheme || {};
+      const nextCustom = {
+        bg: existingCustom.bg || '#F5F0FF',
+        card: existingCustom.card || '#FFFFFF',
+        ink: existingCustom.ink || '#1E1B4B',
+        obsidian: existingCustom.obsidian || '#312E81',
+        lime: existingCustom.lime || '#F472B6'
+      };
+      for (const key of ['bg', 'card', 'ink', 'obsidian', 'lime']) {
+        if (rawCustom[key] !== undefined) {
+          if (typeof rawCustom[key] !== 'string' || !hexRegex.test(rawCustom[key].trim())) {
+            return res.status(400).json({ error: `Invalid hex color for ${key}` });
+          }
+          nextCustom[key] = rawCustom[key].trim();
+        }
+      }
+      updates.customTheme = nextCustom;
+    }
+
+    if (req.body?.paperPattern !== undefined) {
+      if (!validPatterns.includes(req.body.paperPattern)) {
+        return res.status(400).json({ error: 'Invalid paper pattern' });
+      }
+      updates.paperPattern = req.body.paperPattern;
+    }
+
+    if (req.body?.inkColor !== undefined && typeof req.body.inkColor === 'string') {
+      updates.inkColor = req.body.inkColor.trim();
+    }
+    if (req.body?.accentInk !== undefined && typeof req.body.accentInk === 'string') {
+      updates.accentInk = req.body.accentInk.trim();
+    }
+
+    if (req.body?.sketchIntensity !== undefined) {
+      const val = Number(req.body.sketchIntensity);
+      if (!Number.isFinite(val) || val < 0 || val > 100) {
+        return res.status(400).json({ error: 'Sketch intensity must be between 0 and 100' });
+      }
+      updates.sketchIntensity = val;
+    }
+
+    if (req.body?.fontScale !== undefined) {
+      const scale = Number(req.body.fontScale);
+      if (!Number.isFinite(scale) || scale < 0.9 || scale > 1.15) {
+        return res.status(400).json({ error: 'Font scale must be between 0.9 and 1.15' });
+      }
+      updates.fontScale = scale;
+    }
+
+    if (req.body?.currencySymbol !== undefined) {
+      if (typeof req.body.currencySymbol !== 'string' || !req.body.currencySymbol.trim() || req.body.currencySymbol.trim().length > 4) {
+        return res.status(400).json({ error: 'Invalid currency symbol' });
+      }
+      updates.currencySymbol = req.body.currencySymbol.trim();
+    }
+
+    if (req.body?.appLockEnabled !== undefined) {
+      updates.appLockEnabled = Boolean(req.body.appLockEnabled);
+    }
+
+    if (req.body?.appLockPin !== undefined) {
+      const pin = String(req.body.appLockPin);
+      if (!/^\d{4}$/.test(pin)) {
+        return res.status(400).json({ error: 'App Lock PIN must be exactly 4 digits' });
+      }
+      updates.appLockPin = pin;
+    }
+
+    const nextTheme = updates.theme
+      ? entitlements.customThemes || updates.theme === 'paper'
+        ? updates.theme
         : currentTheme
       : currentTheme;
 
     user.settings = {
       ...currentSettings,
-      ...req.body,
+      ...updates,
       theme: nextTheme
     };
     user.markModified('settings');
     await user.save();
-    res.json(user.settings);
+    res.json(normalizeSettings(user.settings));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -631,10 +878,15 @@ app.post('/api/admin/news', requireCreatorKey, async (req, res) => {
     if (!message?.trim()) {
       return res.status(400).json({ error: 'Announcement message is required' });
     }
+    const validPages = ['', 'home', 'transactions', 'add', 'profile', 'settings', 'creator'];
+    const cleanPage = typeof actionPage === 'string' ? actionPage.trim() : '';
+    if (!validPages.includes(cleanPage)) {
+      return res.status(400).json({ error: 'Invalid target page' });
+    }
     const created = await NewsBanner.create({
       badge: badge?.trim() || 'NEWS',
       message: message.trim(),
-      actionPage: actionPage || '',
+      actionPage: cleanPage,
       actionLabel: actionLabel?.trim() || '',
       isActive: true
     });
@@ -646,6 +898,9 @@ app.post('/api/admin/news', requireCreatorKey, async (req, res) => {
 
 app.patch('/api/admin/news/:id/toggle', requireCreatorKey, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid banner ID' });
+    }
     const item = await NewsBanner.findById(req.params.id);
     if (!item) return res.status(404).json({ error: 'Banner not found' });
     item.isActive = !item.isActive;
@@ -658,7 +913,11 @@ app.patch('/api/admin/news/:id/toggle', requireCreatorKey, async (req, res) => {
 
 app.delete('/api/admin/news/:id', requireCreatorKey, async (req, res) => {
   try {
-    await NewsBanner.findByIdAndDelete(req.params.id);
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid banner ID' });
+    }
+    const deleted = await NewsBanner.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Banner not found' });
     res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -682,7 +941,7 @@ app.post('/api/support/upi', requireAuth, async (req, res) => {
     const { supporterName, amount, message, upiId, utrReference } = req.body;
     const numericAmount = Number(amount);
 
-    if (!numericAmount || numericAmount < 1) {
+    if (!Number.isFinite(numericAmount) || numericAmount < 1) {
       return res.status(400).json({ error: 'Support amount must be at least ₹1' });
     }
     if (!upiId?.trim()) {
@@ -752,7 +1011,10 @@ app.get('/api/support/contact/mine', requireAuth, async (req, res) => {
 
 app.get('/api/support/contact', requireCreatorKey, async (req, res) => {
   try {
-    const messages = await ContactMessage.find().sort({ createdAt: -1 }).limit(100);
+    const messages = await ContactMessage.find()
+      .select('-senderUserId')
+      .sort({ createdAt: -1 })
+      .limit(100);
     res.json(messages);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -761,6 +1023,9 @@ app.get('/api/support/contact', requireCreatorKey, async (req, res) => {
 
 app.post('/api/support/contact/:id/reply', requireCreatorKey, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid message ID' });
+    }
     const { reply } = req.body;
     if (!reply || !reply.trim()) {
       return res.status(400).json({ error: 'Reply text is required' });
@@ -774,7 +1039,7 @@ app.post('/api/support/contact/:id/reply', requireCreatorKey, async (req, res) =
         isRead: true
       },
       { new: true }
-    );
+    ).select('-senderUserId');
 
     if (!updated) {
       return res.status(404).json({ error: 'Message not found' });
@@ -788,11 +1053,14 @@ app.post('/api/support/contact/:id/reply', requireCreatorKey, async (req, res) =
 
 app.patch('/api/support/contact/:id/read', requireCreatorKey, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid message ID' });
+    }
     const msg = await ContactMessage.findByIdAndUpdate(
       req.params.id,
       { isRead: true },
       { new: true }
-    );
+    ).select('-senderUserId');
     if (!msg) return res.status(404).json({ error: 'Message not found' });
     res.json(msg);
   } catch (err) {
@@ -802,7 +1070,11 @@ app.patch('/api/support/contact/:id/read', requireCreatorKey, async (req, res) =
 
 app.delete('/api/support/contact/:id', requireCreatorKey, async (req, res) => {
   try {
-    await ContactMessage.findByIdAndDelete(req.params.id);
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid message ID' });
+    }
+    const deleted = await ContactMessage.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Message not found' });
     res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -812,12 +1084,20 @@ app.delete('/api/support/contact/:id', requireCreatorKey, async (req, res) => {
 // Admin Console Endpoints (CRUD & Feature Access Only; no personal/financial user data)
 app.get('/api/admin/overview', requireCreatorKey, async (req, res) => {
   try {
-    const [rawUsers, transactions, supporters, messages] = await Promise.all([
-      User.find().select('_id aliasName accountTier entitlements createdAt').sort({ createdAt: -1 }),
-      Transaction.find().sort({ date: -1 }).limit(200),
-      SupportNote.find().sort({ createdAt: -1 }),
-      ContactMessage.find().sort({ createdAt: -1 })
-    ]);
+    const [rawUsers, transactions, totalTransactions, volumeAgg, supporters, messages] =
+      await Promise.all([
+        User.find()
+          .select('_id aliasName accountTier entitlements createdAt')
+          .sort({ createdAt: -1 }),
+        Transaction.find().sort({ date: -1 }).limit(200),
+        Transaction.countDocuments(),
+        Transaction.aggregate([
+          { $match: { isDeleted: false } },
+          { $group: { _id: null, total: { $sum: '$amount' } } }
+        ]),
+        SupportNote.find().sort({ createdAt: -1 }),
+        ContactMessage.find().select('-senderUserId').sort({ createdAt: -1 })
+      ]);
 
     const users = rawUsers.map((u) => ({
       _id: u._id,
@@ -827,16 +1107,13 @@ app.get('/api/admin/overview', requireCreatorKey, async (req, res) => {
       createdAt: u.createdAt
     }));
 
-    const totalVolume = transactions
-      .filter((t) => !t.isDeleted)
-      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-
+    const totalVolume = volumeAgg[0]?.total || 0;
     const totalUpiSupport = supporters.reduce((sum, s) => sum + Number(s.amount || 0), 0);
 
     res.json({
       stats: {
         totalUsers: users.length,
-        totalTransactions: transactions.length,
+        totalTransactions,
         totalVolume,
         totalUpiSupport,
         unreadMessages: messages.filter((m) => !m.isRead).length
@@ -898,13 +1175,19 @@ app.post('/api/admin/users', requireCreatorKey, async (req, res) => {
 
 app.put('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
     const { aliasName, password } = req.body;
     const targetUser = await User.findById(req.params.id);
     if (!targetUser) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    if (aliasName?.trim()) {
+    if (aliasName !== undefined) {
+      if (typeof aliasName !== 'string' || !aliasName.trim()) {
+        return res.status(400).json({ error: 'Alias cannot be empty' });
+      }
       const cleanAlias = aliasName.trim().toLowerCase();
       const taken = await User.findOne({
         aliasName: cleanAlias,
@@ -916,7 +1199,10 @@ app.put('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
       targetUser.aliasName = cleanAlias;
     }
 
-    if (password && password.trim().length >= 6) {
+    if (typeof password === 'string' && password.length > 0) {
+      if (password.trim().length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters' });
+      }
       targetUser.passwordHash = hashPassword(password.trim());
     }
 
@@ -935,6 +1221,9 @@ app.put('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
 
 app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
     const { accountTier, entitlements } = req.body;
     const targetUser = await User.findById(req.params.id);
     if (!targetUser) {
@@ -987,8 +1276,16 @@ app.patch('/api/admin/users/:id/access', requireCreatorKey, async (req, res) => 
 
 app.delete('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
   try {
-    await Transaction.deleteMany({ userId: req.params.id });
-    await User.findByIdAndDelete(req.params.id);
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
+    const deleted = await User.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'User not found' });
+    await Promise.all([
+      Transaction.deleteMany({ userId: req.params.id }),
+      SupportNote.deleteMany({ userId: req.params.id }),
+      ContactMessage.deleteMany({ senderUserId: req.params.id })
+    ]);
     res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -997,7 +1294,11 @@ app.delete('/api/admin/users/:id', requireCreatorKey, async (req, res) => {
 
 app.delete('/api/admin/transactions/:id', requireCreatorKey, async (req, res) => {
   try {
-    await Transaction.findByIdAndDelete(req.params.id);
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid transaction ID' });
+    }
+    const deleted = await Transaction.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Transaction not found' });
     res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1006,11 +1307,20 @@ app.delete('/api/admin/transactions/:id', requireCreatorKey, async (req, res) =>
 
 app.delete('/api/admin/support/:id', requireCreatorKey, async (req, res) => {
   try {
-    await SupportNote.findByIdAndDelete(req.params.id);
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid support note ID' });
+    }
+    const deleted = await SupportNote.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Support note not found' });
     res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
+});
+
+app.use((err, _req, res, _next) => {
+  const status = err?.status || (err?.message?.includes('CORS') ? 403 : 400);
+  res.status(status).json({ error: err?.message || 'Request error' });
 });
 
 const PORT = process.env.PORT || 5000;

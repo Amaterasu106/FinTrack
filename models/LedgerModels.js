@@ -49,8 +49,15 @@ const UserSchema = new mongoose.Schema(
     settings: {
       theme: {
         type: String,
-        enum: ['paper', 'blueprint', 'matcha', 'midnight'],
+        enum: ['paper', 'orange', 'matcha', 'midnight', 'custom'],
         default: 'paper'
+      },
+      customTheme: {
+        bg: { type: String, default: '#F5F0FF' },
+        card: { type: String, default: '#FFFFFF' },
+        ink: { type: String, default: '#1E1B4B' },
+        obsidian: { type: String, default: '#312E81' },
+        lime: { type: String, default: '#F472B6' }
       },
       paperPattern: {
         type: String,
